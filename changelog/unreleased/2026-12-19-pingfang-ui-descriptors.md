@@ -1,0 +1,1 @@
+- **Apple text:** Restore Chinese glyphs when CoreText returns no descriptors for in-memory PingFang UI fonts. Resolve the system collection by URL and match the requested PostScript name and glyph count.

@@ -215,6 +215,23 @@ mod platform {
             .collect()
     }
 
+    // CoreText can return an empty descriptor array for the reserved PingFangUI
+    // collection opened as CFData. Ask for the family, not a PostScript name:
+    // the latter can resolve to a different CFF collection with different glyph IDs.
+    pub(super) fn pingfang_url() -> Option<CfRef<rune_objc::CFURL>> {
+        use rune_objc::CFURL;
+        use rune_objc::core_text::kCTFontURLAttribute;
+
+        let font = CTFont::with_name(&CFString::from_str("PingFang SC"), 0.0, None)?;
+        // SAFETY: kCTFontURLAttribute is a valid CoreText attribute key.
+        let url = unsafe { font.copy_attribute(kCTFontURLAttribute) }?;
+        if url.type_id() != CFURL::cf_type_id() {
+            return None;
+        }
+        // SAFETY: the runtime type was checked above.
+        Some(unsafe { url.cast::<CFURL>() })
+    }
+
     fn open_descriptor(
         blob: &FontBlob,
         index: u32,
@@ -222,18 +239,30 @@ mod platform {
         coords: &[i16],
     ) -> Option<CfRef<CTFontDescriptor>> {
         let data = apple_cf::font_data(blob)?;
-        let descriptors = create_font_descriptors_from_data(&data)?;
-        let at = |i: usize| -> Option<CfRef<CTFontDescriptor>> {
-            let raw = descriptors.get_raw(i)?;
-            // SAFETY: `create_font_descriptors_from_data` returns `CTFontDescriptor` elements;
-            // `CFArray::get_raw` follows the Get Rule.
-            unsafe { CfRef::from_get_rule(raw.cast::<CTFontDescriptor>()) }
-        };
         let want_ps = font_ref
             .name()
             .ok()
             .and_then(|n| n.get(name_id::POSTSCRIPT_NAME))
             .filter(|s| !s.is_empty());
+        let from_data = create_font_descriptors_from_data(&data).filter(|d| !d.is_empty());
+        let from_url = from_data.is_none();
+        let descriptors = match from_data {
+            Some(d) => d,
+            None => {
+                let name = want_ps.as_deref()?.trim_start_matches('.');
+                if !name.starts_with("PingFang") {
+                    return None;
+                }
+                let url = pingfang_url()?;
+                rune_objc::core_text::create_font_descriptors_from_url(&url)?
+            }
+        };
+        let at = |i: usize| -> Option<CfRef<CTFontDescriptor>> {
+            let raw = descriptors.get_raw(i)?;
+            // SAFETY: both CoreText descriptor APIs return `CTFontDescriptor` elements;
+            // `CFArray::get_raw` follows the Get Rule.
+            unsafe { CfRef::from_get_rule(raw.cast::<CTFontDescriptor>()) }
+        };
         let at_idx = at(index as usize);
         let base = match want_ps.as_deref() {
             Some(want) => {
@@ -251,6 +280,12 @@ mod platform {
             }
             None => at_idx,
         }?;
+        if from_url {
+            let face = CTFont::with_font_descriptor(&base, 0.0, None)?;
+            if face.glyph_count() != font_ref.maxp().ok()?.num_glyphs as isize {
+                return None;
+            }
+        }
         if !coords.iter().any(|&c| c != 0) {
             return Some(base);
         }
@@ -484,7 +519,17 @@ mod tests {
     fn system_pingfang_hvgl_rasterizes_and_bypasses_outline_store() {
         let mut faces = Faces::default();
         let mut tested = false;
-        for path in crate::fonts::system_fonts::system_font_files(&["pingfang"]) {
+        // The reserved UI collection is outside the directories system_font_files walks.
+        // The similarly named MobileAsset can contain only CFF faces.
+        let system = platform::pingfang_url()
+            .and_then(|url| {
+                url.copy_file_system_path(rune_objc::CFURLPathStyle::CFURLPOSIXPathStyle)
+            })
+            .map(|s| std::path::PathBuf::from(s.to_string_utf8()));
+        for path in system
+            .into_iter()
+            .chain(crate::fonts::system_fonts::system_font_files(&["pingfang"]))
+        {
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
@@ -498,12 +543,6 @@ mod tests {
                     continue;
                 }
                 let Ok(cmap) = font_ref.cmap() else { continue };
-                let Some(gid_sc) = cmap.map('中').map(|g| g.to_u16()).filter(|&g| g != 0) else {
-                    continue;
-                };
-                let Some(gid_tc) = cmap.map('繁').map(|g| g.to_u16()).filter(|&g| g != 0) else {
-                    continue;
-                };
                 let face = crate::atlas::place::Face {
                     font: crate::fonts::blob::FontData::new(blob.clone(), index),
                     size: 20.0,
@@ -519,7 +558,9 @@ mod tests {
                         .prepare_outline_run(crate::FontSmoothing::Windfoil, &face, &[], 1.0, 0)
                         .is_none()
                 );
-                for (ch, gid) in [('中', gid_sc), ('繁', gid_tc)] {
+                for ch in "中文测试繁".chars() {
+                    let gid = cmap.map(ch).expect("PingFang covers Han text").to_u16();
+                    assert_ne!(gid, 0, "missing glyph for {ch}");
                     let HvglRaster::Bitmap(alpha, at) = rasterize_alpha(
                         &mut faces,
                         &Job {
